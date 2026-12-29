@@ -1,0 +1,8 @@
+{
+  "repos": [
+    "example-org/app-service",
+    "example-org/app-service-config"
+  ],
+  "branch": "release-branch",
+  "tag": "RELEASE_1_0"
+}
