@@ -1,4 +1,4 @@
-"""The 11 evaluators, run against an in-process mock GitHub API.
+"""Full-mode evaluators, run against an in-process mock GitHub API.
 
     python -m unittest -v test_release_refresh
 """
@@ -30,6 +30,7 @@ DEFAULT_BRANCH_SHA = "e" * 40
 class MockGitHub:
     def __init__(self):
         self.calls, self.fail, self.on_call = [], {}, None
+        self.publications = []
         self.download_auth = []
         self.truncate = None
         self.scopes = "repo, workflow"
@@ -162,6 +163,12 @@ class MockGitHub:
                 if f"tags/{rel['tag_name']}" == rest[9:]:
                     rel["draft"] = True
             return 204, None, None
+        if method == "PATCH" and rest.startswith("git/refs/"):
+            name = rest[9:]
+            if name not in r["refs"] or not data.get("force"):
+                return missing
+            r["refs"][name] = ("tag" if data["sha"] in r["notes"] else "commit", data["sha"])
+            return 200, {}, None
         if rest == "git/refs":
             name = data["ref"][5:]
             if name in r["refs"]:
@@ -183,6 +190,8 @@ class MockGitHub:
                                data["prerelease"], [])
             rel["draft"] = data["draft"]
             r["releases"][rel["id"]] = rel
+            if not rel["draft"]:
+                self.publications.append((repo, rel["tag_name"]))
             if data.get("make_latest") == "true":
                 r["latest"] = rel["id"]
             return 201, self.view(repo, rel), None
@@ -204,6 +213,8 @@ class MockGitHub:
             del r["releases"][rid]
             return 204, None, None
         if method == "PATCH":
+            if r["releases"][rid]["draft"] and not data["draft"]:
+                self.publications.append((repo, r["releases"][rid]["tag_name"]))
             r["releases"][rid].update(draft=data["draft"], prerelease=data["prerelease"])
             if data["make_latest"] == "true":
                 r["latest"] = rid
@@ -824,6 +835,150 @@ class E11_Failure(Case):
         self.assertIn(f"{MAIN}: REFRESHED", out)
         self.assertIn(f"{CONFIG}: FAILED", out)
         self.assertIn("completed: deleted tag, deleted release\n", out)
+
+
+class E12_FullMode(Case):
+    def report(self):
+        [path] = self.dir.glob("backups/*/report.json")
+        return json.loads(path.read_text())
+
+    def test_explicit_full_uses_rest_only_and_publishes(self):
+        self.live(CONFIG)[0]["assets"] = []
+        with mock.patch.object(rr.subprocess, "run", side_effect=AssertionError("unexpected CLI")):
+            code, out = self.run_cli("--full")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self.gh.publications, [])
+            self.assertEqual(self.gh.writes, [])
+            code, out = self.run_cli("--full", "--apply")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self.gh.publications, [(MAIN, rr.TAG), (CONFIG, rr.TAG)])
+
+    def test_cross_mode_plan_stops_before_rest(self):
+        (self.dir / "plan.json").write_text(json.dumps({"mode": "tags-only"}))
+        code, out = self.run_cli("--full", "--apply")
+        self.assertEqual((code, self.gh.calls), (1, []), out)
+
+    def test_rollback_restores_both_original_objects_in_reverse_order(self):
+        original = "7" * 40
+        main = self.gh.repos[MAIN]
+        main["refs"][f"tags/{rr.TAG}"] = ("tag", original)
+        main["notes"][original] = {"message": "annotation",
+                                   "object": {"type": "commit", "sha": OLD[MAIN]}}
+        # Deleting the second tag succeeds and turns its release into a draft.
+        self.gh.fail[("DELETE", "/releases/2$")] = 500
+        code, out = self.refresh("--full", "--rollback-on-failure")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn(TOKEN, out)
+        self.assertIn(f"Rolling back {CONFIG}\nRolling back {MAIN}\n", out)
+        self.assertEqual(main["refs"][f"tags/{rr.TAG}"], ("tag", original))
+        self.assertEqual(self.gh.repos[CONFIG]["refs"][f"tags/{rr.TAG}"], ("commit", OLD[CONFIG]))
+        self.assertEqual(self.live(CONFIG)[0]["id"], 2)
+        for n, repo in enumerate(rr.REPOS, 1):
+            [rel] = self.live(repo)
+            self.assertFalse(rel["draft"])
+            self.assertEqual(rel["assets"][0]["data"], f"binary-{n}".encode())
+            result = self.report()[repo]
+            self.assertEqual(result["status"], "rolled back", out)
+            self.assertEqual(result["sha"], OLD[repo])
+            self.assertEqual(result["url"], self.gh.view(repo, rel)["html_url"])
+        self.assertIn("error", self.report()[CONFIG])
+
+    def test_restore_after_release_and_tag_deletion(self):
+        route = self.gh.route
+
+        def fail_once(method, url, body, headers):
+            if method == "POST" and url.path.endswith("/git/refs"):
+                self.gh.route = route
+                return 503, {"message": "ref creation failed"}, None
+            return route(method, url, body, headers)
+
+        self.gh.route = fail_once
+        code, out = self.refresh("--rollback")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.report()[MAIN]["status"], "rolled back", out)
+        self.assertEqual(self.report()[CONFIG]["status"], "not started")
+        self.assertEqual(self.gh.repos[MAIN]["refs"][f"tags/{rr.TAG}"], ("commit", OLD[MAIN]))
+        [rel] = self.live(MAIN)
+        self.assertEqual((rel["body"], rel["assets"][0]["data"]), ("Notes 1\r\nÜ line", b"binary-1"))
+        self.assertFalse(rel["draft"])
+
+    def test_rollback_resumes_own_partial_draft_leaves_other_drafts_alone(self):
+        draft = self.gh.release(77, rr.TAG, "Someone else's draft", "", False, [])
+        draft["draft"] = True
+        self.gh.repos[MAIN]["releases"][77] = draft
+        self.live(MAIN)[0]["assets"].append(self.gh.asset(11, "second.zip", b"second"))
+        route = self.gh.route
+
+        def fail_once(method, url, body, headers):
+            if method == "POST" and "name=second.zip" in url.query:
+                self.gh.route = route
+                return 500, {"message": "upload failed"}, None
+            return route(method, url, body, headers)
+
+        self.gh.route = fail_once
+        code, out = self.refresh("--rollback")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.report()[MAIN]["status"], "rolled back", out)
+        [published] = [r for r in self.live(MAIN) if not r["draft"]]
+        self.assertEqual([a["data"] for a in published["assets"]], [b"binary-1", b"second"])
+        self.assertTrue(self.gh.repos[MAIN]["releases"][77]["draft"])
+        self.assertFalse(any("/releases/77" in path for _, path in self.gh.writes))
+
+    def test_rollback_failure_does_not_prevent_restoring_earlier_repository(self):
+        self.gh.fail[("POST", f"/{CONFIG}/git/refs$")] = 500
+        code, out = self.refresh("--rollback")
+        self.assertEqual(code, 1, out)
+        self.assertNotIn(TOKEN, out)
+        report = self.report()
+        self.assertEqual(report[MAIN]["status"], "rolled back", out)
+        self.assertEqual(report[CONFIG]["status"], "rollback failed")
+        self.assertIn("500", report[CONFIG]["rollback_error"])
+        self.assertTrue(report[CONFIG]["recovery"])
+        self.assertNotIn(TOKEN, json.dumps(report))
+
+    def test_rollback_refuses_concurrent_tag_change(self):
+        self.gh.fail[("DELETE", f"/{CONFIG}/git/refs/")] = 403
+
+        def race(method, path):
+            if method == "DELETE" and CONFIG in path:
+                self.gh.repos[MAIN]["refs"][f"tags/{rr.TAG}"] = ("commit", DEFAULT_BRANCH_SHA)
+        self.gh.on_call = race
+        code, out = self.refresh("--rollback")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.report()[MAIN]["status"], "rollback failed", out)
+        self.assertIn("unexpected tag", out)
+        self.assertEqual(self.gh.repos[MAIN]["refs"][f"tags/{rr.TAG}"],
+                         ("commit", DEFAULT_BRANCH_SHA))
+        self.assertFalse(any(method == "PATCH" and "/git/refs/" in path
+                             for method, path in self.gh.writes))
+
+    def test_rollback_does_not_republish_a_concurrently_unpublished_release(self):
+        def unpublish(method, path):
+            if method == "DELETE" and CONFIG in path:
+                self.live(MAIN)[0]["draft"] = True
+        self.gh.on_call = unpublish
+        self.gh.fail[("DELETE", f"/{CONFIG}/git/refs/")] = 403
+        code, out = self.refresh("--rollback")
+        self.assertEqual(code, 1, out)
+        self.assertIn("publication state changed", out)
+        self.assertTrue(self.live(MAIN)[0]["draft"])
+        self.assertEqual(self.gh.publications, [(MAIN, rr.TAG)])
+        self.assertEqual(self.report()[MAIN]["status"], "rollback failed")
+
+    def test_unknown_draft_blocks_rollback(self):
+        def race(method, path):
+            if method == "DELETE" and CONFIG in path:
+                draft = self.gh.release(77, rr.TAG, "New draft", "", False, [])
+                draft["draft"] = True
+                self.gh.repos[MAIN]["releases"][77] = draft
+        self.gh.on_call = race
+        self.gh.fail[("DELETE", f"/{CONFIG}/git/refs/")] = 403
+        code, out = self.refresh("--rollback")
+        self.assertEqual(code, 1, out)
+        self.assertIn("unexpected release or draft", out)
+        self.assertEqual(self.report()[MAIN]["status"], "rollback failed")
+        self.assertEqual(self.gh.repos[MAIN]["refs"][f"tags/{rr.TAG}"], ("commit", NEW[MAIN]))
+        self.assertTrue(self.gh.repos[MAIN]["releases"][77]["draft"])
 
 
 if __name__ == "__main__":

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Release refresh harness: delete and recreate the paired releases.
+"""Preview or refresh configured tags, with or without GitHub releases.
 
     python release_refresh.py                 # read-only preview, saves a plan file
     python release_refresh.py --apply         # refresh exactly what was previewed
-    python release_refresh.py --repo app-service   # one repository
+    python release_refresh.py --tags-only     # preview Git tag updates only
 
 Repositories, branch and tag come from release-refresh.json (see the example file).
-The token is read from GH_TOKEN or GITHUB_TOKEN and is never written anywhere.
+Only full mode needs GH_TOKEN or GITHUB_TOKEN. Tags-only uses Git authentication.
 Python 3.9+, standard library only. Exit codes: 0 ok, 1 stopped/failed, 2 usage.
 """
 import argparse
@@ -19,6 +19,7 @@ import os
 import pathlib
 import re
 import shlex
+import subprocess
 import sys
 import time
 import urllib.error
@@ -147,6 +148,10 @@ def read_release(gh, repo):
     rel = gh.get_or_none(f"/repos/{repo}/releases/tags/{TAG}")
     if rel is None:
         return None
+    return release_details(gh, repo, rel)
+
+
+def release_details(gh, repo, rel):
     latest = gh.get_or_none(f"/repos/{repo}/releases/latest")
     assets = gh.pages(f"/repos/{repo}/releases/{rel['id']}/assets")
     return {
@@ -210,7 +215,7 @@ def permission_result(info, scopes_header):
         return ["you do not have write permission"], []
     if scopes_header is None:
         return ["write permission is uncertain: GitHub does not report scopes for this token "
-                "type. Use a classic or 'gh auth token' token with the 'repo' scope"], []
+                "type. Use a classic token with the 'repo' scope"], []
     scopes = {s.strip() for s in scopes_header.split(",")}
     if "repo" not in scopes and not ("public_repo" in scopes and info.get("private") is False):
         return ["token lacks the 'repo' scope"], []
@@ -277,17 +282,18 @@ def inspect(gh, repo):
 
 # ------------------------------------------------------------------ Harness
 
-class Harness:
-    def __init__(self, gh, repos, plan_path, backup_root, token, out=None):
-        self.gh, self.repos = gh, repos
+class RefreshRun:
+    def __init__(self, repos, plan_path, backup_root, token=None, out=None):
+        self.repos = repos
         self.plan_path, self.backup_root = pathlib.Path(plan_path), pathlib.Path(backup_root)
         self._token, self._out = token, out
         self.run_dir = None
         self.results = {}
-        self.backup_digests = {}
+        # Only confirmed writes are eligible for automatic rollback.
+        self.changes = {}
 
     def clean(self, text):
-        return str(text).replace(self._token, "***")
+        return str(text).replace(self._token, "***") if self._token else str(text)
 
     def say(self, text=""):
         print(self.clean(text), file=self._out or sys.stdout)
@@ -298,9 +304,14 @@ class Harness:
     def show(self, state):
         tag, rel = state["tag"], state["release"]
         self.say(f"\n{state['repo']}")
+        if "remote" in state:
+            self.say(f"  Git remote         : {state['remote']}")
         self.say(f"  current tag target : {tag['commit'] if tag else 'MISSING'}")
         self.say(f"  proposed SHA       : {state['target'] or 'UNRESOLVED'}")
-        if state["action"] == "refresh":
+        if state["action"] == "refresh" and rel is None:
+            self.say(f"  planned actions    : back up and move tag {TAG} with a Git lease. "
+                     "No release will be published.")
+        elif state["action"] == "refresh":
             self.say(f"  planned actions    : back up; delete tag and release {TAG}; recreate "
                      f"both at the proposed SHA; restore {len(rel['assets'])} asset(s)")
         elif state["action"] == "skip":
@@ -313,9 +324,9 @@ class Harness:
             self.say(f"  warning: {text}")
 
     def check_all(self):
-        states = [inspect(self.gh, repo) for repo in self.repos]
+        states = [self.inspect(repo) for repo in self.repos]
         for state in states:
-            if self._token in json.dumps(state):  # a backup would store the credential
+            if self._token and self._token in json.dumps(state):  # a backup would store the credential
                 state["blockers"].append("the release or tag text contains your token; "
                                          "remove it and revoke the token")
                 state["action"] = "blocked"
@@ -326,24 +337,29 @@ class Harness:
         return states
 
     def plan_data(self, states):
-        return {"api_url": self.gh.api_url, "tag": TAG, "branch": BRANCH, "states": states}
+        return {"mode": self.mode, "tag": TAG, "branch": BRANCH, "states": states}
 
-    def preview(self):
+    def preview(self, rollback=False):
         self.plan_path.unlink(missing_ok=True)  # a stale plan must not be applied
-        self.say("PREVIEW (read-only)")
+        self.say(f"PREVIEW (read-only) --{self.mode}  branch={BRANCH} tag={TAG}")
         states = self.check_all()
         self.save(self.plan_path, self.plan_data(states))
-        self.say(f"\nPlan saved to {self.plan_path}. Nothing changed on GitHub. "
-                 "Run again with --apply to refresh.")
+        flags = "--apply --rollback-on-failure" if rollback else "--apply"
+        self.say(f"\nPlan saved to {self.plan_path}. Nothing changed remotely. "
+                 f"Repeat the same selection with --{self.mode} {flags} to refresh.")
 
-    def apply(self):
+    def apply(self, rollback=False):
         if not self.plan_path.is_file():
             raise Stop(f"No plan at {self.plan_path}. Run a preview first.")
         try:
             plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
         except ValueError:
             raise Stop(f"{self.plan_path} is not a valid plan. Run the preview again.") from None
-        self.say("APPLY")
+        if not isinstance(plan, dict) or plan.get("mode") != self.mode:
+            raise Stop(f"Expected a --{self.mode} plan. Run the preview again.")
+        self.say(f"APPLY --{self.mode}  branch={BRANCH} tag={TAG}")
+        if rollback:
+            self.say("Rollback enabled. Restoring a tag or release can trigger another deployment.")
         states = self.check_all()
         # Compare in the same redacted form in which the plan was saved.
         if plan != json.loads(self.clean(json.dumps(self.plan_data(states)))):
@@ -354,7 +370,8 @@ class Harness:
         for s in states:
             self.results[s["repo"]] = {
                 "status": "pending" if s in todo else "skipped", "completed": [],
-                "sha": s["target"], "url": s["release"]["url"], "recovery": []}
+                "mode": self.mode, "original_ref_sha": s["tag"]["ref_sha"],
+                "sha": s["target"], "url": (s["release"] or {}).get("url"), "recovery": []}
         if todo:
             stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
             self.run_dir = self.backup_root / stamp
@@ -366,7 +383,43 @@ class Harness:
             self.say(f"\nBackups saved to {self.run_dir}")
             self.recheck_before_writes(states)
         for s in todo:
-            self.refresh(s)
+            repo = s["repo"]
+            try:
+                self.say(f"\nRefreshing {repo}")
+                if self.inspect(repo) != s:
+                    raise Stop("remote state changed just before refresh")
+                self.refresh(s)
+                self.results[repo]["status"] = "refreshed"
+            except (Exception, KeyboardInterrupt) as exc:
+                self.failed(s, exc, todo, rollback)
+                raise Stop(f"{repo}: {self.results[repo]['error']}") from None
+        self.report()
+
+    def failed(self, state, exc, todo, rollback):
+        repo = state["repo"]
+        result = self.results[repo]
+        result.update(status="failed", error=self.clean(f"{type(exc).__name__}: {exc}"))
+        for res in self.results.values():
+            if res["status"] == "pending":
+                res["status"] = "not started"
+                res["recovery"] = [f"Nothing changed here. Preview again once {repo} is fixed."]
+        if rollback:
+            for item in reversed(todo):
+                name = item["repo"]
+                if name not in self.changes:
+                    continue
+                res = self.results[name]
+                self.say(f"Rolling back {name}")
+                try:
+                    url = self.restore(item)
+                    res.update(status="rolled back", sha=item["tag"]["commit"], url=url)
+                except (Exception, KeyboardInterrupt) as failure:
+                    res.update(status="rollback failed", rollback_error=self.clean(failure))
+                    res["recovery"] = [
+                        f"Check {TAG} in {name} against {self.folder(item)} before retrying. "
+                        f"Original tag object: {item['tag']['ref_sha']}."]
+        if result["status"] == "failed":
+            result["recovery"] = self.recovery(state)
         self.report()
 
     def recheck_before_writes(self, states):
@@ -374,7 +427,7 @@ class Harness:
         for state in states:
             repo = state["repo"]
             try:
-                if inspect(self.gh, repo) != state:
+                if self.inspect(repo) != state:
                     raise Stop("remote state changed during backup")
             except (Stop, AttributeError, KeyError, TypeError, ValueError) as exc:
                 message = f"{repo}: {exc}. No writes made. Run the preview again."
@@ -386,6 +439,40 @@ class Harness:
 
     def folder(self, state):
         return self.run_dir / state["repo"].split("/")[1]
+
+    def report(self):
+        self.say("\nREPORT")
+        for repo, res in self.results.items():
+            self.say(f"\n{repo}: {res['status'].upper()}")
+            if res["status"] in ("refreshed", "skipped", "rolled back"):
+                self.say(f"  SHA: {res['sha']}")
+                if res["url"]:
+                    self.say(f"  URL: {res['url']}")
+            if res.get("error"):
+                self.say(f"  error: {res['error']} (the failed step may still have taken effect)")
+            if "rollback_error" in res:
+                self.say(f"  rollback error: {res['rollback_error']}")
+            if res["status"] in ("failed", "rollback failed", "rolled back"):
+                self.say(f"  completed: {', '.join(res['completed']) or 'nothing'}")
+            for number, step in enumerate(res["recovery"], 1):
+                self.say(f"  recovery {number}: {step}")
+        if self.run_dir:
+            self.save(self.run_dir / "report.json", self.results)
+
+
+class Harness(RefreshRun):
+    mode = "full"
+
+    def __init__(self, gh, repos, plan_path, backup_root, token, out=None):
+        super().__init__(repos, plan_path, backup_root, token, out)
+        self.gh = gh
+        self.backup_digests = {}
+
+    def inspect(self, repo):
+        return inspect(self.gh, repo)
+
+    def plan_data(self, states):
+        return {**super().plan_data(states), "api_url": self.gh.api_url}
 
     def download_asset(self, repo, asset):
         data, _ = self.gh.request("GET", f"/repos/{repo}/releases/assets/{asset['id']}",
@@ -423,105 +510,164 @@ class Harness:
         result = self.results[repo]
         done = result["completed"].append
         base = f"/repos/{repo}"
-        self.say(f"\nRefreshing {repo}")
-        try:
-            if inspect(self.gh, repo) != state:
-                raise Stop("remote state changed just before deletion")
-            result["status"] = "failed"  # until proven otherwise
-            # Tag first: if GitHub refuses, the release is still untouched.
-            self.gh.json("DELETE", f"{base}/git/refs/tags/{TAG}")
-            done("deleted tag")
-            self.gh.json("DELETE", f"{base}/releases/{old['id']}")
-            done("deleted release")
+        # Tag first: if GitHub refuses, the release is still untouched.
+        self.gh.json("DELETE", f"{base}/git/refs/tags/{TAG}")
+        change = self.changes[repo] = {
+            "ref_sha": None, "release_id": old["id"],
+            "asset_ids": {a["id"] for a in old["assets"]}}
+        done("deleted tag")
+        self.gh.json("DELETE", f"{base}/releases/{old['id']}")
+        change["release_id"] = None
+        change["asset_ids"].clear()
+        done("deleted release")
 
-            ref_sha = sha
-            if state["tag"]["message"] is not None:
-                ref_sha = self.gh.json("POST", f"{base}/git/tags", {
-                    "tag": TAG, "message": state["tag"]["message"],
-                    "object": sha, "type": "commit"})["sha"]
-            self.gh.json("POST", f"{base}/git/refs", {"ref": f"refs/tags/{TAG}", "sha": ref_sha})
-            done(f"created tag at {sha}")
+        ref_sha = sha
+        if state["tag"]["message"] is not None:
+            ref_sha = self.gh.json("POST", f"{base}/git/tags", {
+                "tag": TAG, "message": state["tag"]["message"],
+                "object": sha, "type": "commit"})["sha"]
+        self.gh.json("POST", f"{base}/git/refs", {"ref": f"refs/tags/{TAG}", "sha": ref_sha})
+        change["ref_sha"] = ref_sha
+        done(f"created tag at {sha}")
+        self.publish(state)
+        result["url"] = self.read_back(state)
+        done("verified on GitHub")
 
-            # With assets, publish last so nobody sees a release with files missing.
-            publish = {"prerelease": old["prerelease"], "draft": False,
-                       "make_latest": "true" if old["latest"] else "false"}
+    def publish(self, state, draft=None, uploaded=()):
+        """Publish from backup, or finish a known draft during rollback."""
+        repo, sha, old = state["repo"], state["target"], state["release"]
+        done = self.results[repo]["completed"].append
+        change = self.changes[repo]
+        path = f"/repos/{repo}/releases"
+        publish = {"prerelease": old["prerelease"], "draft": False,
+                   "make_latest": "true" if old["latest"] else "false"}
+        if draft is None:
             fields = {"tag_name": TAG, "target_commitish": sha,
                       "name": old["title"], "body": old["notes"]}
-            if not old["assets"]:
-                self.gh.json("POST", f"{base}/releases", {**fields, **publish})
-            else:
-                new = self.gh.json("POST", f"{base}/releases", {
-                    **fields, "prerelease": old["prerelease"], "draft": True})
+            # With assets, publish last so nobody sees a release with files missing.
+            flags = {"prerelease": old["prerelease"], "draft": True} if old["assets"] else publish
+            new = self.gh.json("POST", path, {**fields, **flags})
+            change.update(release_id=new["id"], draft=flags["draft"])
+            if old["assets"]:
+                draft = new
                 done("created draft release")
-                upload = new["upload_url"].split("{")[0]
-                for index, asset in enumerate(old["assets"]):
-                    query = {"name": asset["name"]}
-                    if asset["label"]:
-                        query["label"] = asset["label"]
-                    self.gh.request("POST", f"{upload}?{urllib.parse.urlencode(query)}",
-                                    raw=self.asset_path(state, index).read_bytes(),
-                                    content_type=asset["content_type"])
-                    done(f"uploaded asset {asset['name']}")
-                self.gh.json("PATCH", f"{base}/releases/{new['id']}", publish)
-            done("published release")
-            result["url"] = self.read_back(state)
-            done("verified on GitHub")
-            result["status"] = "refreshed"
-        except (Exception, KeyboardInterrupt) as exc:  # always leave recovery steps
-            result["status"] = "failed"
-            result["error"] = self.clean(f"{type(exc).__name__}: {exc}")
-            for name, res in self.results.items():
-                if res["status"] == "pending":
-                    res["status"] = "not started"
-                    res["recovery"] = ["Nothing changed here. Preview again once "
-                                       f"{repo} is fixed."]
-            result["recovery"] = self.recovery(state)
-            self.report()
-            raise Stop(f"{repo}: {result['error']}") from None
+        if draft is not None:
+            for index, asset in enumerate(old["assets"]):
+                if asset["name"] in uploaded:
+                    continue
+                upload = draft["upload_url"].split("{")[0]
+                query = {"name": asset["name"]}
+                if asset["label"]:
+                    query["label"] = asset["label"]
+                data = self.asset_path(state, index).read_bytes()
+                digest = "sha256:" + hashlib.sha256(data).hexdigest()
+                if digest != self.backup_digests[repo, asset["name"]]:
+                    raise Stop(f"local backup of {asset['name']} has changed")
+                response, _ = self.gh.request("POST", f"{upload}?{urllib.parse.urlencode(query)}",
+                                              raw=data, content_type=asset["content_type"])
+                change["asset_ids"].add(json.loads(response)["id"])
+                done(f"uploaded asset {asset['name']}")
+            self.gh.json("PATCH", f"{path}/{draft['id']}", {**publish, "target_commitish": sha})
+            change["draft"] = False
+        done("published release")
+
+    def release_problem(self, state, rel, partial=False):
+        """A draft being recovered may be missing some of the original assets."""
+        repo, old = state["repo"], state["release"]
+        fields = ("title", "notes", "prerelease") if partial else (
+            "title", "notes", "prerelease", "draft", "latest")
+        expected = {a["name"]: a for a in old["assets"]}
+        mismatch = "release metadata or assets differ from the original"
+        if any(rel[key] != old[key] for key in fields):
+            return mismatch
+        for asset in rel["assets"]:
+            name = asset["name"]
+            original = expected.pop(name, None)
+            if not original or any(asset[k] != original[k]
+                                   for k in ("label", "content_type", "size", "state")):
+                return mismatch
+            digest = asset["digest"]
+            if not digest:
+                _, digest = self.download_asset(repo, asset)
+            if digest != self.backup_digests[repo, name]:
+                return f"asset '{name}' differs from the backup"
+        return mismatch if expected and not partial else ""
 
     def read_back(self, state):
         repo = state["repo"]
-
-        def asset_problem(rel):
-            for asset in rel["assets"]:
-                digest = asset["digest"]
-                if not digest:
-                    _, digest = self.download_asset(repo, asset)
-                if digest != self.backup_digests[repo, asset["name"]]:
-                    return f"asset '{asset['name']}' differs from the backup"
-            return ""
-
-        def content(rel):
-            return {k: rel[k] for k in ("title", "notes", "draft", "prerelease", "latest")}, [
-                (a["name"], a["label"], a["content_type"], a["size"], a["state"])
-                for a in rel["assets"]]
-
+        change = self.changes[repo]
         problem = ""
         for attempt in range(READBACK_TRIES):
             if attempt:
                 time.sleep(READBACK_WAIT)
-            tag = read_tag(self.gh, state["repo"])
-            rel = read_release(self.gh, state["repo"])
+            tag = read_tag(self.gh, repo)
+            rel = read_release(self.gh, repo)
             if not tag or not rel:
                 problem = "tag or release not visible"
-            elif (tag["commit"], tag["message"]) != (state["target"], state["tag"]["message"]):
+            elif (tag["ref_sha"] != change["ref_sha"] or tag["commit"] != state["target"]
+                  or tag["message"] != state["tag"]["message"]):
                 problem = f"tag is wrong (points to {tag['commit']})"
+            elif rel["id"] != change["release_id"]:
+                problem = "unexpected release ID"
             elif not rel["url"]:
                 problem = "GitHub returned no release URL"
-            elif content(rel) != content(state["release"]):
-                problem = "release metadata or assets differ from the original"
             else:
-                problem = asset_problem(rel)
+                problem = self.release_problem(state, rel)
                 if not problem:
                     return rel["url"]
         raise Stop(f"read-back check failed: {problem}")
+
+    def restore(self, state):
+        """Reuse an intact release or draft. Never delete releases during rollback."""
+        repo = state["repo"]
+        base = f"/repos/{repo}"
+        change = self.changes[repo]
+        releases = [r for r in self.gh.pages(f"{base}/releases")
+                    if r["tag_name"] == TAG and not (r["draft"] and r["id"] in state["other_drafts"])]
+        expected = [] if change["release_id"] is None else [change["release_id"]]
+        if [r["id"] for r in releases] != expected:
+            raise Stop("unexpected release or draft, refusing rollback")
+        draft, uploaded = None, []
+        if releases:
+            current = release_details(self.gh, repo, releases[0])
+            if current["immutable"]:
+                raise Stop("release is immutable")
+            # The original release can become a draft as a side effect of tag deletion.
+            # For replacements, only accept the publication state we acknowledged.
+            if "draft" in change and change["draft"] != current["draft"]:
+                raise Stop("publication state changed, refusing rollback")
+            if {a["id"] for a in current["assets"]} != change["asset_ids"]:
+                raise Stop("release assets changed, refusing rollback")
+            problem = self.release_problem(state, current, partial=current["draft"])
+            if problem:
+                raise Stop(problem)
+            if current["draft"]:
+                draft = releases[0]
+                uploaded = [a["name"] for a in current["assets"]]
+
+        # REST has no force-with-lease. Check the exact ref just before writing.
+        tag = read_tag(self.gh, repo)
+        if (tag and tag["ref_sha"]) != change["ref_sha"]:
+            raise Stop("unexpected tag, refusing rollback")
+        original = state["tag"]["ref_sha"]
+        if tag:
+            self.gh.json("PATCH", f"{base}/git/refs/tags/{TAG}", {"sha": original, "force": True})
+        else:
+            self.gh.json("POST", f"{base}/git/refs", {"ref": f"refs/tags/{TAG}", "sha": original})
+        change["ref_sha"] = original
+        self.results[repo]["completed"].append(f"restored tag object {original}")
+        restored = {**state, "target": state["tag"]["commit"]}
+        if not releases or draft:
+            self.publish(restored, draft, uploaded)
+        return self.read_back(restored)
 
     def recovery(self, state):
         """Look at what is really on GitHub now, then say how to finish."""
         repo, old = state["repo"], state["release"]
         q = shlex.quote
         folder = self.folder(state)
-        steps = [f"Original details and assets are in {folder}"]
+        steps = [f"Original details and assets are in {folder}. Use GitHub or the REST API "
+                 "to recover. Any gh commands below are optional examples."]
         try:
             tag = read_tag(self.gh, repo)
             rels = [r for r in self.gh.pages(f"/repos/{repo}/releases") if r["tag_name"] == TAG
@@ -564,20 +710,151 @@ class Harness:
         steps.append("Then preview again; finished repositories will be skipped.")
         return steps
 
-    def report(self):
-        self.say("\nREPORT")
-        for repo, res in self.results.items():
-            self.say(f"\n{repo}: {res['status'].upper()}")
-            if res["status"] in ("refreshed", "skipped"):
-                self.say(f"  SHA: {res['sha']}\n  URL: {res['url']}")
-            if res.get("error"):
-                self.say(f"  error: {res['error']} (the failed step may still have taken effect)")
-            if res["status"] == "failed":
-                self.say(f"  completed: {', '.join(res['completed']) or 'nothing'}")
-            for number, step in enumerate(res["recovery"], 1):
-                self.say(f"  recovery {number}: {step}")
-        if self.run_dir:
-            self.save(self.run_dir / "report.json", self.results)
+
+# ---------------------------------------------------------------- Git only
+
+def git(repo, *args, cwd=None, data=None):
+    """Use Git's authentication. Never copy credential-bearing diagnostics to a report."""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+        env.pop(key, None)
+    try:
+        proc = subprocess.run(["git", "-c", "http.followRedirects=false", *args],
+                              env=env, cwd=cwd, input=data or b"", capture_output=True,
+                              timeout=120)
+    except FileNotFoundError:
+        raise Stop("Git is required for --tags-only.") from None
+    except subprocess.TimeoutExpired:
+        raise Stop(f"{repo}: git {args[0]} timed out") from None
+    if proc.returncode:
+        hint = {"ls-remote": "check the URL and Git read access",
+                "fetch": "check Git read access and remote refs",
+                "tag": "check Git tagger name and email",
+                "push": "check Git write access, tag protection and the expected ref"}
+        raise Stop(f"{repo}: git {args[0]} failed ({proc.returncode}); "
+                   f"{hint.get(args[0], 'check the local backup and Git configuration')}")
+    return proc.stdout
+
+
+class TagsOnly(RefreshRun):
+    mode = "tags-only"
+
+    def __init__(self, base, repos, plan_path, backup_root):
+        super().__init__(repos, plan_path, backup_root)
+        # Keep credentials and arbitrary Git remote helpers out of plans and argv.
+        if not isinstance(base, str) or re.search(r"[\x00-\x20\x7f?#\\]", base):
+            raise Stop("Invalid git_base_url.")
+        try:
+            url = urllib.parse.urlsplit(base)
+            valid = ((url.scheme in ("https", "ssh") and url.hostname and
+                      (url.username is None or (url.scheme == "ssh" and url.username == "git"))
+                      and url.password is None) or
+                     (url.scheme == "file" and not url.netloc and url.path.startswith("/")))
+        except ValueError:
+            valid = False
+        if not valid:
+            raise Stop("Use an https://, ssh://git@ or file:/// git_base_url without secrets.")
+        self.base = base.rstrip("/") if url.scheme != "file" else "file://" + url.path.rstrip("/")
+        self.branch_ref, self.tag_ref = f"refs/heads/{BRANCH}", f"refs/tags/{TAG}"
+        self.prepared = {}
+
+    def inspect(self, repo):
+        remote = f"{self.base}/{repo}.git"
+        peeled = self.tag_ref + "^{}"
+        lines = git(repo, "ls-remote", remote, self.branch_ref, self.tag_ref, peeled)
+        refs = {}
+        for line in lines.decode("ascii", errors="replace").splitlines():
+            sha, _, ref = line.partition("\t")
+            if (ref not in (self.branch_ref, self.tag_ref, peeled) or ref in refs
+                    or not SHA_RE.fullmatch(sha)):
+                raise Stop(f"{repo}: unexpected git ls-remote response")
+            refs[ref] = sha
+        target, current = refs.get(self.branch_ref), refs.get(self.tag_ref)
+        tag = {"ref_sha": current, "commit": refs.get(peeled, current)} if current else None
+        blockers, warnings = [], []
+        if not target:
+            blockers.append(f"MISSING: branch {BRANCH} does not exist")
+        if not tag:
+            blockers.append(f"MISSING: tag {TAG} does not exist")
+        action = "blocked"
+        if not blockers:
+            action = "skip" if tag["commit"] == target else "refresh"
+        if action == "refresh" and peeled in refs:
+            warnings.append("annotated tag: will reuse its message with your Git identity; "
+                            "signed and nested tags are refused during backup")
+        return {"repo": repo, "remote": remote, "target": target, "tag": tag,
+                "release": None, "blockers": blockers, "warnings": warnings, "action": action}
+
+    def backup(self, state):
+        repo, tag, target = state["repo"], state["tag"], state["target"]
+        folder = self.folder(state)
+        folder.mkdir(parents=True)
+        self.save(folder / "state.json", state)
+        # Isolate the objects and refs from the caller's checkout. Retain both tips
+        # for manual recovery even when the old commit has no other remote ref.
+        bare = folder / "backup.git"
+        git(repo, "init", "--bare", "--quiet", str(bare.resolve()))
+        git(repo, "remote", "add", "origin", state["remote"], cwd=bare)
+        git(repo, "fetch", "--depth=1", "--no-tags", "--no-recurse-submodules",
+            state["remote"], f"{self.branch_ref}:refs/backup/target",
+            f"{self.tag_ref}:refs/backup/original", cwd=bare)
+        tips = git(repo, "rev-parse", "refs/backup/target^{commit}", "refs/backup/original",
+                   "refs/backup/original^{commit}", cwd=bare).decode().splitlines()
+        if tips != [target, tag["ref_sha"], tag["commit"]]:
+            raise Stop(f"{repo}: refs changed during backup. Preview again.")
+        new_ref = target
+        if tag["ref_sha"] != tag["commit"]:
+            raw = git(repo, "cat-file", "tag", tag["ref_sha"], cwd=bare)
+            header, _, message = raw.partition(b"\n\n")
+            if (b"type commit" not in header.splitlines() or
+                    re.search(rb"(?m)^-----BEGIN (PGP|SSH|SIGNED MESSAGE)", message)):
+                raise Stop(f"{repo}: refusing to replace a signed or nested tag")
+            git(repo, "tag", "-a", "--no-sign", "--cleanup=verbatim", "-F", "-", TAG, target,
+                cwd=bare, data=message)
+            new_ref = git(repo, "rev-parse", self.tag_ref, cwd=bare).decode().strip()
+        self.prepared[repo] = new_ref
+        # Check receive-pack access for all updates before the first real push.
+        # Server hooks and protection rules can still reject the actual operation.
+        self.push_ref(state, tag["ref_sha"], new_ref, dry_run=True)
+
+    def push_ref(self, state, expected, new_ref, *, dry_run=False):
+        repo = state["repo"]
+        bare = self.folder(state) / "backup.git"
+        # A pushInsteadOf rule can silently select a fork with the same old tag.
+        # Compare effective URLs in memory only, as Git may inject credentials.
+        inspected = git(repo, "ls-remote", "--get-url", state["remote"])
+        if (git(repo, "remote", "get-url", "--all", "origin", cwd=bare) != inspected or
+                git(repo, "remote", "get-url", "--push", "--all", "origin", cwd=bare) != inspected):
+            raise Stop(f"{repo}: Git fetch and push URLs differ. Check Git URL rewrites.")
+        flags = ["--dry-run"] if dry_run else []
+        output = git(repo, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                     *flags, f"--force-with-lease={self.tag_ref}:{expected}", state["remote"],
+                     f"{new_ref}:{self.tag_ref}", cwd=bare)
+        # A concurrent writer can make push report success with "up to date".
+        if not any(line.startswith(b"+\t") for line in output.splitlines()):
+            raise Stop("Git did not confirm a tag replacement. Check the remote tag.")
+
+    def push(self, state, expected, new_ref, commit):
+        repo = state["repo"]
+        self.push_ref(state, expected, new_ref)
+        self.changes[repo] = new_ref
+        self.results[repo]["completed"].append(f"pushed {TAG} at {commit}")
+        if self.inspect(repo)["tag"] != {"ref_sha": new_ref, "commit": commit}:
+            raise Stop("tag read-back check failed")
+        self.results[repo]["completed"].append("verified remote tag")
+
+    def refresh(self, state):
+        self.push(state, state["tag"]["ref_sha"], self.prepared[state["repo"]], state["target"])
+
+    def restore(self, state):
+        original = state["tag"]
+        self.push(state, self.changes[state["repo"]], original["ref_sha"], original["commit"])
+
+    def recovery(self, state):
+        return [f"Check refs/tags/{TAG} in {state['repo']} before retrying. "
+                f"The original object is refs/backup/original in {self.folder(state) / 'backup.git'}."]
 
 
 def load_config(path):
@@ -598,6 +875,7 @@ def load_config(path):
     if not all(isinstance(v, str) and name.fullmatch(v) for v in (branch, tag)):
         raise Stop(f"{path}: 'branch' and 'tag' must be plain names without slashes.")
     REPOS, BRANCH, TAG = tuple(repos), branch, tag
+    return data
 
 
 def pick_repos(names):
@@ -610,10 +888,17 @@ def pick_repos(names):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Preview or refresh the paired releases.")
+    parser = argparse.ArgumentParser(description="Preview or refresh configured tags and releases.",
+                                     allow_abbrev=False)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--tags-only", action="store_true", help="move tags using Git authentication")
+    modes.add_argument("--full", action="store_true",
+                       help="refresh tags and releases via REST (default)")
     parser.add_argument("--repo", action="append", default=[],
-                        help="limit to one allowed repository (default: both)")
+                        help="limit to an allowed repository (repeatable, default: all)")
     parser.add_argument("--apply", action="store_true", help="make the previewed changes")
+    parser.add_argument("--rollback-on-failure", "--rollback", action="store_true",
+                        help="on apply failure, try to restore confirmed changes in reverse order")
     parser.add_argument("--config", default="release-refresh.json")
     parser.add_argument("--plan", default="release-refresh-plan.json")
     parser.add_argument("--backup-dir", default="release-refresh-backups")
@@ -622,24 +907,26 @@ def main(argv=None):
                         help="GitHub Enterprise Server: https://HOST/api/v3")
     args = parser.parse_args(argv)
     try:
-        load_config(args.config)
+        config = load_config(args.config)
         repos = pick_repos(args.repo)
+        if args.tags_only:
+            harness = TagsOnly(config.get("git_base_url", "https://github.com"),
+                               repos, args.plan, args.backup_dir)
+        else:
+            token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+            if not token:
+                raise Stop("set GH_TOKEN or GITHUB_TOKEN first.")
+            harness = Harness(GitHub(args.api_url, token), repos, args.plan, args.backup_dir, token)
     except Stop as exc:
         print(f"STOPPED: {exc}", file=sys.stderr)
         return 1
     except ValueError as exc:
         parser.error(str(exc))
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if not token:
-        print("STOPPED: set GH_TOKEN or GITHUB_TOKEN first.", file=sys.stderr)
-        return 1
     try:
-        harness = Harness(GitHub(args.api_url, token), repos, args.plan, args.backup_dir, token)
-    except Stop as exc:
-        print(f"STOPPED: {exc}", file=sys.stderr)
-        return 1
-    try:
-        harness.apply() if args.apply else harness.preview()
+        if args.apply:
+            harness.apply(args.rollback_on_failure)
+        else:
+            harness.preview(args.rollback_on_failure)
         return 0
     except KeyboardInterrupt:
         if any(r["completed"] for r in harness.results.values()):
@@ -649,7 +936,7 @@ def main(argv=None):
             print("\nSTOPPED: interrupted before any change.", file=sys.stderr)
         return 1
     except (Stop, OSError) as exc:
-        print(f"\nSTOPPED: {str(exc).replace(token, '***')}", file=sys.stderr)
+        print(f"\nSTOPPED: {harness.clean(exc)}", file=sys.stderr)
         return 1
 
 
