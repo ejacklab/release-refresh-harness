@@ -393,6 +393,9 @@ class Harness:
             handle.write(state["release"]["notes"])
         for index, asset in enumerate(state["release"]["assets"]):
             data, digest = self.download_asset(state["repo"], asset)
+            if self._token.encode() in data:
+                raise Stop(f"{state['repo']}: asset '{asset['name']}' contains your token. "
+                           "Remove it and revoke the token.")
             if len(data) != asset["size"] or (asset["digest"] and digest != asset["digest"]):
                 raise Stop(f"{state['repo']}: backup of asset '{asset['name']}' does not match "
                            "GitHub.")

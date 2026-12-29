@@ -335,6 +335,26 @@ class E04_Credentials(Case):
         self.assert_blocked("contains your token")
         self.assertEqual([p for p in self.dir.rglob("*") if p.is_file() and p != self.config], [])
 
+    def test_token_inside_second_binary_asset_stops_before_persistence(self):
+        data = b"\xff\x00" + TOKEN.encode() + b"\x00\x80"
+        self.live(CONFIG)[0]["assets"].append(self.gh.asset(21, "secret.zip", data))
+        code, out = self.refresh()
+        self.assertEqual((code, self.gh.writes), (1, []))
+        self.assertIn("secret.zip", out)
+        self.assertIn("contains your token", out)
+        self.assertNotIn(TOKEN, out)
+        self.assertFalse(list(self.dir.rglob("secret.zip")))
+        for path in self.dir.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(TOKEN.encode(), path.read_bytes(), path)
+
+    def test_similar_binary_data_preserved(self):
+        data = b"\xff\x00" + TOKEN[:-1].encode() + b"\x00\x80"
+        self.live(MAIN)[0]["assets"] = [self.gh.asset(10, "app.zip", data)]
+        code, out = self.refresh("--repo", MAIN)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.live(MAIN)[0]["assets"][0]["data"], data)
+
     def test_token_not_sent_to_download_host(self):
         self.refresh()
         self.assertEqual(self.gh.download_auth, [None, None])

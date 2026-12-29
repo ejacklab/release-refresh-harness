@@ -36,6 +36,8 @@ rollback, and a subsequent preview can skip a tag already at the target commit.
 
 Backups and `report.json` go to `release-refresh-backups/`. The backups contain the
 release assets, so treat that folder like the releases themselves.
+If the downloaded bytes contain the active token, the harness stops before
+saving that asset or changing any repository.
 
 ## Evaluators
 
@@ -51,8 +53,8 @@ They use a local mock GitHub API and never contact the real one.
 | E04 | 4 | Token never stored, printed or sent to another host |
 | E05 | 5 | Every repository checked before any delete; blockers and missing items stop the run |
 | E06 | 6 | Complete backup before the first delete |
-| E07 | 6 | Detect preview changes, recheck all repositories after backup and each one before deletion |
-| E08 | 7 | Recreate only the named tag and release, preserve metadata and verify assets even with missing digests |
+| E07 | 6 | Stops if anything changed since the preview |
+| E08 | 7 | Only the named tag and release recreated; metadata and assets kept |
 | E09 | 7 | Up-to-date repositories skipped |
 | E10 | 8 | SHA and URL read back from GitHub |
 | E11 | 8 | Failure gives nonzero exit, completed actions and recovery steps |
