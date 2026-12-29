@@ -219,6 +219,8 @@ def inspect(gh, repo):
     """Read everything needed to decide what to do. Never writes."""
     body, headers = gh.request("GET", f"/repos/{repo}")
     info = json.loads(body)
+    if not isinstance(info, dict):
+        raise Stop(f"Invalid repository response from /repos/{repo}")
     blockers, warnings = permission_result(info, headers.get("X-OAuth-Scopes"))
     if info["full_name"].lower() != repo.lower():
         blockers.append(f"repository now resolves to {info['full_name']}, which is out of scope")
@@ -274,6 +276,7 @@ class Harness:
         self._token, self._out = token, out
         self.run_dir = None
         self.results = {}
+        self.backup_digests = {}
 
     def clean(self, text):
         return str(text).replace(self._token, "***")
@@ -353,12 +356,33 @@ class Harness:
             except (Stop, OSError) as exc:
                 raise Stop(f"Backup failed: {exc} Nothing was changed.") from None
             self.say(f"\nBackups saved to {self.run_dir}")
+            self.recheck_before_writes(states)
         for s in todo:
             self.refresh(s)
         self.report()
 
+    def recheck_before_writes(self, states):
+        """Recheck the whole selection, including skips, after the last backup."""
+        for state in states:
+            repo = state["repo"]
+            try:
+                if inspect(self.gh, repo) != state:
+                    raise Stop("remote state changed during backup")
+            except (Stop, AttributeError, KeyError, TypeError, ValueError) as exc:
+                message = f"{repo}: {exc}. No writes made. Run the preview again."
+                for result in self.results.values():
+                    result["status"] = "not started"
+                    result["recovery"] = [self.clean(message)]
+                self.report()
+                raise Stop(message) from None
+
     def folder(self, state):
         return self.run_dir / state["repo"].split("/")[1]
+
+    def download_asset(self, repo, asset):
+        data, _ = self.gh.request("GET", f"/repos/{repo}/releases/assets/{asset['id']}",
+                                  accept="application/octet-stream")
+        return data, "sha256:" + hashlib.sha256(data).hexdigest()
 
     def backup(self, state):
         """Save metadata and verified asset bytes. Runs for every repo before any delete."""
@@ -368,14 +392,13 @@ class Harness:
         with open(folder / "notes.md", "w", encoding="utf-8", newline="") as handle:
             handle.write(state["release"]["notes"])
         for index, asset in enumerate(state["release"]["assets"]):
-            data, _ = self.gh.request(
-                "GET", f"/repos/{state['repo']}/releases/assets/{asset['id']}",
-                accept="application/octet-stream")
-            digest = "sha256:" + hashlib.sha256(data).hexdigest()
+            data, digest = self.download_asset(state["repo"], asset)
             if len(data) != asset["size"] or (asset["digest"] and digest != asset["digest"]):
                 raise Stop(f"{state['repo']}: backup of asset '{asset['name']}' does not match "
                            "GitHub.")
             self.asset_path(state, index).write_bytes(data)
+            # Keep the preview state unchanged even when GitHub omitted the digest.
+            self.backup_digests[state["repo"], asset["name"]] = digest
 
     def asset_path(self, state, index):
         # GitHub names are single path components; basename keeps that true locally.
@@ -446,11 +469,16 @@ class Harness:
             raise Stop(f"{repo}: {result['error']}") from None
 
     def read_back(self, state):
-        old_digests = {a["name"]: a["digest"] for a in state["release"]["assets"]}
+        repo = state["repo"]
 
-        def same_bytes(rel):
-            return all(not a["digest"] or not old_digests.get(a["name"])
-                       or a["digest"] == old_digests[a["name"]] for a in rel["assets"])
+        def asset_problem(rel):
+            for asset in rel["assets"]:
+                digest = asset["digest"]
+                if not digest:
+                    _, digest = self.download_asset(repo, asset)
+                if digest != self.backup_digests[repo, asset["name"]]:
+                    return f"asset '{asset['name']}' differs from the backup"
+            return ""
 
         def content(rel):
             return {k: rel[k] for k in ("title", "notes", "draft", "prerelease", "latest")}, [
@@ -467,10 +495,12 @@ class Harness:
                 problem = "tag or release not visible"
             elif (tag["commit"], tag["message"]) != (state["target"], state["tag"]["message"]):
                 problem = f"tag is wrong (points to {tag['commit']})"
-            elif content(rel) != content(state["release"]) or not same_bytes(rel):
+            elif content(rel) != content(state["release"]):
                 problem = "release metadata or assets differ from the original"
             else:
-                return rel["url"]
+                problem = asset_problem(rel)
+                if not problem:
+                    return rel["url"]
         raise Stop(f"read-back check failed: {problem}")
 
     def recovery(self, state):

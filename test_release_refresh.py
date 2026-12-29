@@ -447,8 +447,134 @@ class E07_ChangedSincePreview(Case):
         code, _ = self.refresh()
         self.assertEqual((code, self.gh.writes), (1, []))
 
+    def assert_config_blocks_all(self, trigger, change):
+        # The last backup is where a per-repository check alone misses drift.
+        def during_backup(method, path):
+            if method == "GET" and path == trigger:
+                change()
+        self.gh.on_call = during_backup
+        code, out = self.refresh()
+        self.assertIn(("GET", trigger), self.gh.calls)
+        self.assertEqual((code, self.gh.writes), (1, []), out)
+        self.assertIn(CONFIG, out.split("STOPPED:")[-1])
+        self.assertIn("preview", out.split("STOPPED:")[-1].lower())
+        self.assertNotIn(": REFRESHED", out)
+        self.assertNotIn(": SKIPPED", out)
+        self.assertEqual([self.live(r)[0]["id"] for r in (MAIN, CONFIG)], [1, 2])
+        [report_path] = self.dir.glob("backups/*/report.json")
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        for repo in (MAIN, CONFIG):
+            self.assertEqual(report[repo]["status"], "not started")
+            self.assertEqual(report[repo]["completed"], [])
+            self.assertTrue(report[repo]["recovery"])
+        return out
+
+    def advance_config(self):
+        self.gh.repos[CONFIG]["refs"][f"heads/{rr.BRANCH}"] = ("commit", "9" * 40)
+
+    def test_second_branch_changes_during_last_backup(self):
+        self.assert_config_blocks_all(f"/repos/{CONFIG}/releases/assets/20", self.advance_config)
+
+    def test_skipped_repo_changes_during_backup(self):
+        self.gh.repos[CONFIG]["refs"][f"tags/{rr.TAG}"] = ("commit", NEW[CONFIG])
+        self.assert_config_blocks_all(f"/repos/{MAIN}/releases/assets/10", self.advance_config)
+
+    def test_second_branch_unreadable_after_backup(self):
+        def block():
+            self.gh.fail[("GET", f"/{CONFIG}/git/ref/heads/{rr.BRANCH}$")] = 503
+        out = self.assert_config_blocks_all(f"/repos/{CONFIG}/releases/assets/20", block)
+        self.assertIn("503", out)
+        self.assertNotIn(TOKEN, out)
+
+    def test_malformed_second_repo_response_after_backup(self):
+        route = self.gh.route
+
+        def malformed(method, url, body, headers):
+            if method == "GET" and url.path == f"/repos/{CONFIG}":
+                return 200, [], None
+            return route(method, url, body, headers)
+
+        def break_response():
+            self.gh.route = malformed
+        self.assert_config_blocks_all(f"/repos/{CONFIG}/releases/assets/20", break_response)
+
+    def test_late_change_still_blocks_second_delete(self):
+        def change(method, path):
+            if method == "PATCH" and path.startswith(f"/repos/{MAIN}/releases/"):
+                self.advance_config()
+        self.gh.on_call = change
+        code, out = self.refresh()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"{MAIN}: REFRESHED", out)
+        self.assertIn(f"{CONFIG}: FAILED", out)
+        self.assertFalse([p for _, p in self.gh.writes if f"/{CONFIG}/" in p])
+        self.assertEqual(self.live(CONFIG)[0]["id"], 2)
+        self.assertEqual(self.gh.repos[CONFIG]["refs"][f"tags/{rr.TAG}"], ("commit", OLD[CONFIG]))
+
 
 class E08_Recreate(Case):
+    def change_uploaded_asset(self, change):
+        def before_publish(method, path):
+            if method == "PATCH" and path.startswith(f"/repos/{MAIN}/releases/"):
+                change(self.live(MAIN)[0]["assets"][-1])
+        self.gh.on_call = before_publish
+
+    def assert_verification_fails(self, reason="read-back check failed"):
+        code, out = self.refresh()
+        self.assertEqual(code, 1, out)
+        self.assertIn(reason, out)
+        self.assertIn(f"{MAIN}: FAILED", out)
+        self.assertIn(f"{CONFIG}: NOT STARTED", out)
+        self.assertNotIn(": REFRESHED", out)
+        self.assertNotIn(TOKEN, out)
+        self.assertFalse([p for _, p in self.gh.writes if f"/{CONFIG}/" in p])
+        [report_path] = self.dir.glob("backups/*/report.json")
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report[MAIN]["status"], "failed")
+        self.assertIn("published release", report[MAIN]["completed"])
+        self.assertNotIn("verified on GitHub", report[MAIN]["completed"])
+        self.assertTrue(report[MAIN]["recovery"])
+        return out
+
+    def test_same_size_corruption_without_new_digest(self):
+        self.change_uploaded_asset(lambda a: a.update(data=b"changed!", digest=None))
+        self.assert_verification_fails()
+        self.assertEqual(self.live(MAIN)[0]["assets"][0]["data"], b"changed!")
+
+    def test_original_without_digest_still_checks_new_digest(self):
+        del self.live(MAIN)[0]["assets"][0]["digest"]
+        changed = b"changed!"
+        digest = "sha256:" + hashlib.sha256(changed).hexdigest()
+        self.change_uploaded_asset(lambda a: a.update(data=changed, digest=digest))
+        self.assert_verification_fails()
+
+    def test_intact_asset_with_neither_digest(self):
+        self.live(MAIN)[0]["assets"][0]["digest"] = None
+        self.change_uploaded_asset(lambda a: a.pop("digest"))
+        code, out = self.refresh("--repo", MAIN)
+        self.assertEqual(code, 0, out)
+        [asset] = self.live(MAIN)[0]["assets"]
+        self.assertEqual(asset["data"], b"binary-1")
+        self.assertIn(("GET", f"/repos/{MAIN}/releases/assets/{asset['id']}"), self.gh.calls)
+        self.assertEqual(self.gh.download_auth, [None, None])
+
+    def test_unreadable_recreated_asset_cannot_pass_without_digest(self):
+        def block(asset):
+            asset["digest"] = None
+            self.gh.fail[("GET", f"/releases/assets/{asset['id']}$")] = 503
+        self.change_uploaded_asset(block)
+        self.assert_verification_fails("503")
+
+    def test_corruption_in_second_asset_with_neither_digest(self):
+        extra = self.gh.asset(11, "second.zip", b"original")
+        extra["digest"] = None
+        self.live(MAIN)[0]["assets"].append(extra)
+        self.change_uploaded_asset(lambda a: a.update(data=b"changed!", digest=None))
+        out = self.assert_verification_fails()
+        self.assertIn("asset 'second.zip'", out)
+        self.assertEqual([a["data"] for a in self.live(MAIN)[0]["assets"]],
+                         [b"binary-1", b"changed!"])
+
     def test_deleted_recreated_and_preserved(self):
         other = {r: json.dumps(self.gh.repos[r]["releases"][n + 50], default=str)
                  for n, r in enumerate(rr.REPOS, 1)}
