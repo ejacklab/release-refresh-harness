@@ -138,6 +138,11 @@ def read_tag(gh, repo):
     return tag
 
 
+def release_url(rel):
+    url = rel.get("html_url")
+    return url if isinstance(url, str) and url.strip() else None
+
+
 def read_release(gh, repo):
     rel = gh.get_or_none(f"/repos/{repo}/releases/tags/{TAG}")
     if rel is None:
@@ -146,7 +151,7 @@ def read_release(gh, repo):
     assets = gh.pages(f"/repos/{repo}/releases/{rel['id']}/assets")
     return {
         "id": rel["id"],
-        "url": rel["html_url"],
+        "url": release_url(rel),
         "title": rel.get("name") or "",
         "notes": rel.get("body") or "",
         "draft": bool(rel.get("draft")),
@@ -242,7 +247,10 @@ def inspect(gh, repo):
     if rel is None:
         blockers.append(f"MISSING: published release {TAG} does not exist")
     if tag and rel and state["target"] == tag["commit"] and not blockers:
-        state["action"] = "skip"
+        if not rel["url"]:
+            blockers.append("GitHub returned no release URL for the current tag")
+        else:
+            state["action"] = "skip"
         return state
 
     if rel:
@@ -498,6 +506,8 @@ class Harness:
                 problem = "tag or release not visible"
             elif (tag["commit"], tag["message"]) != (state["target"], state["tag"]["message"]):
                 problem = f"tag is wrong (points to {tag['commit']})"
+            elif not rel["url"]:
+                problem = "GitHub returned no release URL"
             elif content(rel) != content(state["release"]):
                 problem = "release metadata or assets differ from the original"
             else:
@@ -537,8 +547,8 @@ class Harness:
                          f"Publish it: gh api -X PATCH repos/{repo}/releases/{old['id']} "
                          "-F draft=false")
         elif live:
-            steps.append(f"A published release exists: {live[0]['html_url']}. Compare it with "
-                         "the backup.")
+            location = release_url(live[0]) or f"tag {TAG} in {repo}"
+            steps.append(f"A published release exists: {location}. Compare it with the backup.")
         else:
             for draft in rels:
                 steps.append("Remove the incomplete draft: "

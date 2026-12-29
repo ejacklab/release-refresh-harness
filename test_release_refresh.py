@@ -645,6 +645,73 @@ class E09_Skip(Case):
 
 
 class E10_ReadBack(Case):
+    def test_blank_url_after_publication_fails(self):
+        view = self.gh.view
+
+        def blank(repo, rel):
+            result = view(repo, rel)
+            if rel["id"] > 1000:
+                result["html_url"] = "  "
+            return result
+        self.gh.view = blank
+        code, out = self.refresh()
+        self.assertEqual(code, 1, out)
+        self.assertIn("release URL", out)
+        self.assertIn(f"{MAIN}: FAILED", out)
+        self.assertIn(f"{CONFIG}: NOT STARTED", out)
+        self.assertNotIn(": REFRESHED", out)
+        self.assertFalse([p for _, p in self.gh.writes if f"/{CONFIG}/" in p])
+
+    def test_absent_url_after_publication_keeps_recovery_report(self):
+        view = self.gh.view
+
+        def without_url(repo, rel):
+            result = view(repo, rel)
+            if rel["id"] > 1000:
+                del result["html_url"]
+            return result
+        self.gh.view = without_url
+        code, out = self.refresh("--repo", MAIN)
+        self.assertEqual(code, 1, out)
+        self.assertIn("release URL", out)
+        [path] = self.dir.glob("backups/*/report.json")
+        result = json.loads(path.read_text(encoding="utf-8"))[MAIN]
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(result["recovery"])
+        self.assertNotIn("verified on GitHub", result["completed"])
+
+    def test_current_release_without_url_cannot_report_success(self):
+        self.gh.repos[CONFIG]["refs"][f"tags/{rr.TAG}"] = ("commit", NEW[CONFIG])
+        view = self.gh.view
+
+        def missing(repo, rel):
+            result = view(repo, rel)
+            if repo == CONFIG:
+                result["html_url"] = None
+            return result
+        self.gh.view = missing
+        self.assert_blocked("release URL")
+
+    def test_mixed_results_pair_each_sha_with_its_returned_url(self):
+        self.gh.repos[CONFIG]["refs"][f"tags/{rr.TAG}"] = ("commit", NEW[CONFIG])
+        view = self.gh.view
+
+        def enterprise(repo, rel):
+            result = view(repo, rel)
+            result["html_url"] = f"https://git.example:8443/{repo}/releases/{rel['id']}"
+            return result
+        self.gh.view = enterprise
+        code, out = self.refresh()
+        self.assertEqual(code, 0, out)
+        [path] = self.dir.glob("backups/*/report.json")
+        report = json.loads(path.read_text(encoding="utf-8"))
+        for repo, status in [(MAIN, "refreshed"), (CONFIG, "skipped")]:
+            url = enterprise(repo, self.live(repo)[0])["html_url"]
+            self.assertIn(f"{repo}: {status.upper()}\n  SHA: {NEW[repo]}\n  URL: {url}\n", out)
+            self.assertEqual((report[repo]["status"], report[repo]["sha"], report[repo]["url"]),
+                             (status, NEW[repo], url))
+        self.assertFalse([p for _, p in self.gh.writes if f"/{CONFIG}/" in p])
+
     def test_reports_live_sha_and_url(self):
         _, out = self.refresh()
         for repo in rr.REPOS:
